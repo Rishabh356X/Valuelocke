@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nuzlocke Auction Draft Tool</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700;900&display=swap');
+        
+        body { font-family: 'Inter', sans-serif; }
+        
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #1e293b; }
+        ::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #64748b; }
+        
+        .fade-in { animation: fadeIn 0.3s ease-in-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        
+        .discord-embed {
+            background-color: #2B2D31;
+            border-left: 4px solid #9b59b6;
+            color: #DBDEE1;
+            font-family: 'Inter', sans-serif; /* Fallback for Discord's gg sans */
+        }
+        
+        .discord-title { color: #00b0f4; }
+        .discord-header { color: #FFFFFF; font-weight: 700; margin-top: 12px; margin-bottom: 2px; }
+        .rendering-pixelated { image-rendering: pixelated; }
+    </style>
+</head>
+<body class="bg-slate-900 text-slate-100 h-screen flex flex-col overflow-hidden selection:bg-indigo-500 selection:text-white">
+
+    <div id="toast-container" class="fixed top-4 right-4 z-50 flex flex-col gap-2"></div>
+    
+    <!-- Top Navigation -->
+    <header class="bg-slate-800 border-b border-slate-700 p-4 shadow-md flex justify-between items-center z-10 shrink-0">
+        <div class="flex items-center gap-3">
+            <i class="fa-solid fa-gavel text-indigo-400 text-2xl"></i>
+            <h1 class="text-xl font-bold tracking-wider">NUZLOCKE <span class="text-indigo-400">AUCTION DRAFT</span></h1>
+        </div>
+        <div id="header-controls"></div>
+    </header>
+
+    <!-- Main App Area -->
+    <main id="app" class="flex-1 overflow-hidden flex relative"></main>
+
+    <script>
+        const MAX_GEN4_ID = 493; // Limit to Gens 1-4
+        
+        const PLAYER_COLORS = ['bg-red-500', 'bg-blue-500', 'bg-green-500', 'bg-yellow-500', 'bg-purple-500', 'bg-pink-500', 'bg-orange-500', 'bg-cyan-500'];
+
+        let state = {
+            phase: 'setup', // 'setup' | 'generating' | 'draft' | 'complete'
+            round: 1, // 1 or 2
+            players: [],
+            pool: [],
+            filteredPool: [],
+            startingBudget: 1000,
+            activeNomination: null,
+            currentBid: 0,
+            highestBidderId: null,
+            searchQuery: '',
+            chainCache: {}, // Cache evolution chains to save API calls
+            hidePool: false
+        };
+
+        function showToast(message, type = 'info') {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            const colorClass = type === 'error' ? 'bg-red-600' : type === 'success' ? 'bg-emerald-600' : 'bg-slate-700';
+            
+            toast.className = `${colorClass} text-white px-4 py-3 rounded shadow-lg flex items-center gap-2 fade-in transform transition-all duration-300 translate-x-0`;
+            toast.innerHTML = `
+                <i class="fa-solid ${type === 'error' ? 'fa-circle-exclamation' : type === 'success' ? 'fa-check-circle' : 'fa-info-circle'}"></i>
+                <span>${message}</span>
+            `;
+            
+            container.appendChild(toast);
+            
+            setTimeout(() => {
+                toast.classList.add('opacity-0', 'translate-x-full');
+                setTimeout(() => toast.remove(), 300);
+            }, 3000);
+        }
+
+        function getGenById(id) {
+            if (id <= 151) return 1;
+            if (id <= 251) return 2;
+            if (id <= 386) return 3;
+            if (id <= 493) return 4;
+            return 0;
+        }
+
+        // Checks if a pokemon is valid for a given level cap based on its evolution chain
+        function isValidForLevel(chainNode, targetName, levelCap) {
+            // DFS to find the path from base species to our target
+            function findPath(node, currentPath) {
+                if (node.species.name === targetName) return [...currentPath, node];
+                for (let nextNode of node.evolves_to) {
+                    let res = findPath(nextNode, [...currentPath, node]);
+                    if (res) return res;
+                }
+                return null;
+            }
+
+            const path = findPath(chainNode, []);
+            if (!path) return true; // Failsafe, shouldn't happen
+
+            // Verify every step required to reach this pokemon
+            for (let i = 1; i < path.length; i++) {
+                const evoDetails = path[i].evolution_details;
+                if (!evoDetails || evoDetails.length === 0) continue;
+
+                let canEvolve = false;
+                for (let detail of evoDetails) {
+                    // Only allow purely level-based evolutions that respect the level cap.
+                    // Special evolutions (stones, happiness, trade, etc.) often have min_level as null
+                    // and will be correctly rejected, forcing the base/previous form to be drafted.
+                    if (detail.min_level !== null) {
+                        if (detail.min_level <= levelCap) canEvolve = true;
+                    }
+                }
+                if (!canEvolve) return false; // This step breaks the level cap or requires a special evo (stone, happiness, trade)
+            }
+            return true;
+        }
+
+        // Transforms raw API data into our Discord Embed format
+        function formatPokemonData(pokeData, speciesData) {
+            const id = pokeData.id;
+            const name = speciesData.names.find(n => n.language.name === 'en')?.name || pokeData.name.charAt(0).toUpperCase() + pokeData.name.slice(1);
+            
+            const types = pokeData.types.map(t => t.type.name.charAt(0).toUpperCase() + t.type.name.slice(1)).join(', ');
+            
+            const abilities = pokeData.abilities.map(a => {
+                let label = a.is_hidden ? 'H' : (a.slot - 1);
+                let aName = a.ability.name.split('-').map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ');
+                return `${label}: ${aName}`;
+            }).join(' | ');
+
+            let bst = 0;
+            const stats = pokeData.stats.map(s => {
+                bst += s.base_stat;
+                return s.base_stat;
+            }).join(' / ');
+
+            const weightKg = pokeData.weight / 10;
+            let bp = 20;
+            if (weightKg >= 10 && weightKg < 25) bp = 40;
+            else if (weightKg >= 25 && weightKg < 50) bp = 60;
+            else if (weightKg >= 50 && weightKg < 100) bp = 80;
+            else if (weightKg >= 100 && weightKg < 200) bp = 100;
+            else if (weightKg >= 200) bp = 120;
+
+            let genderRateStr = "Genderless";
+            if (speciesData.gender_rate === 0) genderRateStr = "Male Only";
+            else if (speciesData.gender_rate === 8) genderRateStr = "Female Only";
+            else if (speciesData.gender_rate !== -1) {
+                let femalePct = (speciesData.gender_rate / 8) * 100;
+                genderRateStr = `${100 - femalePct}% M / ${femalePct}% F`;
+            }
+
+            return {
+                id,
+                name,
+                gen: getGenById(id),
+                sprite: pokeData.sprites.front_default || `https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/${id}.png`,
+                types,
+                abilities,
+                stats,
+                bst,
+                weight: `${weightKg} kg (${bp} BP)`,
+                genderRateStr
+            };
+        }
+
+        async function generatePool() {
+            state.phase = 'generating';
+            renderApp();
+
+            const targetCount = state.round === 1 ? 25 : 10;
+            const levelCap = state.round === 1 ? 15 : 22;
+            
+            state.pool = [];
+            state.filteredPool = [];
+            let fetchedIds = new Set();
+            
+            const progressText = document.getElementById('loading-text');
+
+            while (state.pool.length < targetCount) {
+                // Random Gen 1-4 Pokemon
+                let id = Math.floor(Math.random() * MAX_GEN4_ID) + 1;
+                if (fetchedIds.has(id)) continue;
+                fetchedIds.add(id);
+
+                try {
+                    const speciesRes = await fetch(`https://pokeapi.co/api/v2/pokemon-species/${id}/`);
+                    if(!speciesRes.ok) continue;
+                    const speciesData = await speciesRes.json();
+
+                    // Skip Legendaries and Mythicals
+                    if (speciesData.is_legendary || speciesData.is_mythical) continue;
+
+                    const chainUrl = speciesData.evolution_chain.url;
+                    let chainData;
+                    
+                    if (state.chainCache[chainUrl]) {
+                        chainData = state.chainCache[chainUrl];
+                    } else {
+                        const chainRes = await fetch(chainUrl);
+                        chainData = await chainRes.json();
+                        state.chainCache[chainUrl] = chainData;
+                    }
+
+                    if (isValidForLevel(chainData.chain, speciesData.name, levelCap)) {
+                        const pokeRes = await fetch(`https://pokeapi.co/api/v2/pokemon/${id}/`);
+                        const pokeData = await pokeRes.json();
+                        
+                        state.pool.push(formatPokemonData(pokeData, speciesData));
+                        if(progressText) {
+                            progressText.innerText = `Found ${state.pool.length} / ${targetCount} Valid Pokémon (Cap: Lv ${levelCap})...`;
+                        }
+                    }
+                } catch (e) {
+                    console.error("Fetch error for ID", id, e);
+                }
+            }
+
+            // Sort pool by ID for cleaner look, or leave random. Leaving random is fun for drafts.
+            state.filteredPool = [...state.pool];
+            state.phase = 'draft';
+            renderApp();
+        }
+
+        function renderSetup() {
+            const app = document.getElementById('app');
+            document.getElementById('header-controls').innerHTML = ''; 
+
+            let playersList = state.players.map((p, index) => `
+                <div class="flex justify-between items-center bg-slate-700 p-3 rounded mb-2 fade-in border-l-4 border-${PLAYER_COLORS[index % PLAYER_COLORS.length].split('-')[1]}-500">
+                    <span class="font-bold">${p.name}</span>
+                    <button class="text-red-400 hover:text-red-300" onclick="removePlayer('${p.id}')">
+                        <i class="fa-solid fa-trash"></i>
+                    </button>
+                </div>
+            `).join('') || '<div class="text-slate-400 text-center py-4 italic">No players added yet. Add players below.</div>';
+
+            app.innerHTML = `
+                <div class="w-full h-full overflow-y-auto p-8 flex justify-center items-start">
+                    <div class="max-w-4xl w-full grid grid-cols-1 md:grid-cols-2 gap-8">
+                        
+                        <!-- Left Col: Settings -->
+                        <div class="bg-slate-800 p-6 rounded-xl shadow-xl border border-slate-700">
+                            <h2 class="text-2xl font-bold mb-6 border-b border-slate-700 pb-2 text-indigo-400"><i class="fa-solid fa-gear mr-2"></i>Draft Rules</h2>
+                            
+                            <div class="bg-slate-900 p-4 rounded mb-6 border border-slate-600 text-sm">
+                                <ul class="space-y-3 text-slate-300">
+                                    <li><i class="fa-solid fa-check text-emerald-500 mr-2"></i><strong>Generations:</strong> 1 - 4</li>
+                                    <li><i class="fa-solid fa-check text-emerald-500 mr-2"></i><strong>Round 1:</strong> 25 Randoms | Level Cap 15</li>
+                                    <li><i class="fa-solid fa-check text-emerald-500 mr-2"></i><strong>Round 2:</strong> 10 Randoms | Level Cap 22</li>
+                                    <li><i class="fa-solid fa-check text-emerald-500 mr-2"></i><strong>Validation:</strong> Auto-filters impossibly evolved Pokémon (e.g., skips Infernape in R1). Skips stone/special evos (e.g., Ninetales) so players must draft lower stages.</li>
+                                </ul>
+                            </div>
+
+                            <div class="mb-6">
+                                <label class="block text-sm font-semibold text-slate-400 mb-2">Starting Budget (Points)</label>
+                                <input type="number" id="setup-budget" value="${state.startingBudget}" class="w-full bg-slate-900 border border-slate-600 rounded p-3 text-white focus:outline-none focus:border-indigo-500 transition-colors">
+                            </div>
+
+                            <div class="mb-6 flex items-center gap-3 bg-slate-900 p-3 rounded border border-slate-600">
+                                <input type="checkbox" id="setup-blind" class="w-5 h-5 rounded border-slate-500 bg-slate-800 text-indigo-500 focus:ring-indigo-500 focus:ring-offset-slate-900 cursor-pointer">
+                                <label for="setup-blind" class="text-sm font-semibold text-slate-300 cursor-pointer">Blind Draft (Hide upcoming Pokémon)</label>
+                            </div>
+
+                            <button onclick="startDraft()" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-4 rounded-lg shadow-lg transform transition-all active:scale-95 text-lg">
+                                <i class="fa-solid fa-play mr-2"></i> Generate Round 1 Pool
+                            </button>
+                        </div>
+
+                        <!-- Right Col: Players -->
+                        <div class="bg-slate-800 p-6 rounded-xl shadow-xl border border-slate-700">
+                            <h2 class="text-2xl font-bold mb-6 border-b border-slate-700 pb-2 text-emerald-400"><i class="fa-solid fa-users mr-2"></i>Players</h2>
+                            
+                            <div class="flex gap-2 mb-6">
+                                <input type="text" id="new-player-name" placeholder="Enter player name..." class="flex-1 bg-slate-900 border border-slate-600 rounded p-3 text-white focus:outline-none focus:border-emerald-500 transition-colors" onkeypress="if(event.key === 'Enter') addPlayer()">
+                                <button onclick="addPlayer()" class="bg-emerald-600 hover:bg-emerald-500 px-6 py-3 rounded font-bold transition-colors">Add</button>
+                            </div>
+
+                            <div class="max-h-80 overflow-y-auto pr-2 custom-scrollbar">
+                                ${playersList}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function addPlayer() {
+            const input = document.getElementById('new-player-name');
+            const name = input.value.trim();
+            if (name) {
+                if (state.players.length >= 8) {
+                    showToast("Maximum 8 players supported.", "error");
+                    return;
+                }
+                state.players.push({
+                    id: 'p_' + Date.now(),
+                    name: name,
+                    budget: state.startingBudget,
+                    roster: [],
+                    colorClass: PLAYER_COLORS[state.players.length % PLAYER_COLORS.length]
+                });
+                input.value = '';
+                renderApp();
+            }
+        }
+
+        function removePlayer(id) {
+            state.players = state.players.filter(p => p.id !== id);
+            renderApp();
+        }
+
+        function startDraft() {
+            if (state.players.length < 2) {
+                showToast("Need at least 2 players to draft!", "error");
+                return;
+            }
+            
+            const budgetInput = document.getElementById('setup-budget').value;
+            const blindInput = document.getElementById('setup-blind')?.checked || false;
+            
+            state.startingBudget = parseInt(budgetInput) || 1000;
+            state.hidePool = blindInput;
+            state.players.forEach(p => p.budget = state.startingBudget);
+            
+            state.round = 1;
+            generatePool();
+        }
+
+        function nominateRandom() {
+            if (state.pool.length === 0) return;
+            const randomIndex = Math.floor(Math.random() * state.pool.length);
+            const randomPokemon = state.pool[randomIndex];
+            nominatePokemon(randomPokemon.id);
+        }
+
+        function nominatePokemon(id) {
+            const pokemon = state.pool.find(p => p.id === id);
+            if (!pokemon) return;
+            state.activeNomination = pokemon;
+            state.currentBid = 0;
+            state.highestBidderId = null;
+            renderApp();
+        }
+
+        function placeBid(playerId, amount, isRelative = false) {
+            const player = state.players.find(p => p.id === playerId);
+            if (!player) return;
+
+            let newBid = isRelative ? state.currentBid + amount : amount;
+
+            if (newBid <= state.currentBid) {
+                showToast("Bid must be higher than the current bid!", "error"); return;
+            }
+            if (newBid > player.budget) {
+                showToast(`${player.name} doesn't have enough points!`, "error"); return;
+            }
+
+            state.currentBid = newBid;
+            state.highestBidderId = playerId;
+            renderApp();
+        }
+
+        function placeCustomBid(playerId) {
+            const input = document.getElementById(`custom-bid-${playerId}`);
+            const amount = parseInt(input.value);
+            if (!isNaN(amount) && amount > 0) {
+                placeBid(playerId, amount, false);
+                input.value = ''; 
+            } else {
+                showToast("Enter a valid number.", "error");
+            }
+        }
+
+        function sellPokemon() {
+            if (!state.activeNomination || !state.highestBidderId) return;
+
+            const winner = state.players.find(p => p.id === state.highestBidderId);
+            winner.budget -= state.currentBid;
+            winner.roster.push({
+                ...state.activeNomination,
+                cost: state.currentBid
+            });
+
+            state.pool = state.pool.filter(p => p.id !== state.activeNomination.id);
+            state.filteredPool = state.filteredPool.filter(p => p.id !== state.activeNomination.id);
+            
+            showToast(`${state.activeNomination.name} sold to ${winner.name} for ${state.currentBid}!`, "success");
+
+            state.activeNomination = null;
+            state.currentBid = 0;
+            state.highestBidderId = null;
+            renderApp();
+        }
+        
+        function filterPool(event) {
+            state.searchQuery = event.target.value.toLowerCase();
+            state.filteredPool = state.pool.filter(p => p.name.toLowerCase().includes(state.searchQuery));
+            renderApp(); 
+        }
+
+        function renderDraft() {
+            const app = document.getElementById('app');
+            
+            document.getElementById('header-controls').innerHTML = `
+                <div class="bg-indigo-900/50 text-indigo-200 px-4 py-1.5 rounded-full border border-indigo-700 text-sm font-bold mr-4">
+                    ROUND ${state.round} <span class="opacity-50 mx-2">|</span> LV ${state.round === 1 ? 15 : 22} CAP
+                </div>
+            `;
+
+            let poolGrid = '';
+            if (state.hidePool) {
+                poolGrid = state.filteredPool.map(p => `
+                    <div class="bg-slate-700/30 rounded p-2 flex flex-col items-center border border-slate-600/50 opacity-70">
+                        <div class="w-16 h-16 bg-slate-800 rounded-full flex items-center justify-center mb-1 shadow-inner">
+                            <i class="fa-solid fa-question text-slate-500 text-xl"></i>
+                        </div>
+                        <span class="text-[10px] text-center font-bold mt-1 truncate w-full px-1 text-slate-500 uppercase tracking-widest">???</span>
+                    </div>
+                `).join('');
+            } else {
+                poolGrid = state.filteredPool.map(p => `
+                    <div onclick="nominatePokemon(${p.id})" class="bg-slate-700/50 hover:bg-slate-600 rounded p-2 cursor-pointer flex flex-col items-center transition-all hover:scale-105 border border-transparent hover:border-indigo-400 group relative">
+                        <img src="${p.sprite}" alt="${p.name}" class="w-16 h-16 group-hover:drop-shadow-[0_0_8px_rgba(129,140,248,0.8)] transition-all rendering-pixelated" loading="lazy">
+                        <span class="text-xs text-center font-medium mt-1 truncate w-full px-1">${p.name}</span>
+                    </div>
+                `).join('');
+            }
+
+            let auctionView = '';
+            
+            // Check if Round is over
+            if (state.pool.length === 0) {
+                if (state.round === 1) {
+                    auctionView = `
+                        <div class="flex flex-col items-center justify-center h-full text-center">
+                            <i class="fa-solid fa-trophy text-6xl text-yellow-500 mb-6 drop-shadow-[0_0_15px_rgba(234,179,8,0.4)]"></i>
+                            <h2 class="text-4xl font-black mb-2">Round 1 Complete!</h2>
+                            <p class="text-slate-400 mb-8 max-w-md">All 25 Pokémon have been drafted or skipped. Ready for the final round?</p>
+                            <button onclick="state.round = 2; generatePool()" class="bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-400 hover:to-purple-500 text-white font-black text-xl px-8 py-4 rounded-full shadow-lg transform transition-transform active:scale-95">
+                                Start Round 2 (Lv 22 Cap)
+                            </button>
+                        </div>
+                    `;
+                } else {
+                    auctionView = `
+                        <div class="flex flex-col items-center justify-center h-full text-center">
+                            <i class="fa-solid fa-flag-checkered text-6xl text-emerald-500 mb-6 drop-shadow-[0_0_15px_rgba(16,185,129,0.4)]"></i>
+                            <h2 class="text-4xl font-black mb-2">Draft Complete!</h2>
+                            <p class="text-slate-400 mb-8 max-w-md">All rounds are finished. Check the rosters on the right panel.</p>
+                            <button onclick="location.reload()" class="bg-slate-700 hover:bg-slate-600 text-white px-6 py-2 rounded transition-colors">Start New Draft</button>
+                        </div>
+                    `;
+                }
+            } else if (state.activeNomination) {
+                const active = state.activeNomination;
+                const highestBidder = state.players.find(p => p.id === state.highestBidderId);
+                const highestBidderName = highestBidder ? highestBidder.name : 'No bids yet';
+                
+                const biddingControls = state.players.map(p => {
+                    const isWinning = state.highestBidderId === p.id;
+                    const canAfford1 = p.budget >= state.currentBid + 1;
+                    const canAfford5 = p.budget >= state.currentBid + 5;
+                    const canAfford10 = p.budget >= state.currentBid + 10;
+                    
+                    return `
+                    <div class="flex items-center gap-2 bg-slate-700 p-2 rounded border-l-4 ${p.colorClass.replace('bg-', 'border-')} ${isWinning ? 'ring-1 ring-indigo-400 bg-slate-600' : ''}">
+                        <div class="w-24 font-bold truncate ${isWinning ? 'text-white drop-shadow' : 'text-slate-300'}">${p.name}</div>
+                        <div class="flex-1 flex gap-1">
+                            <button onclick="placeBid('${p.id}', 1, true)" ${!canAfford1 || isWinning ? 'disabled' : ''} class="flex-1 bg-slate-800 hover:bg-slate-500 disabled:opacity-20 disabled:cursor-not-allowed py-1 rounded text-sm font-medium transition-colors">+1</button>
+                            <button onclick="placeBid('${p.id}', 5, true)" ${!canAfford5 || isWinning ? 'disabled' : ''} class="flex-1 bg-slate-800 hover:bg-slate-500 disabled:opacity-20 disabled:cursor-not-allowed py-1 rounded text-sm font-medium transition-colors">+5</button>
+                            <button onclick="placeBid('${p.id}', 10, true)" ${!canAfford10 || isWinning ? 'disabled' : ''} class="flex-1 bg-slate-800 hover:bg-slate-500 disabled:opacity-20 disabled:cursor-not-allowed py-1 rounded text-sm font-medium transition-colors">+10</button>
+                        </div>
+                        <div class="flex items-center gap-1 w-28">
+                            <input type="number" id="custom-bid-${p.id}" placeholder="Pts" class="w-16 bg-slate-900 border border-slate-600 rounded px-1 py-1 text-sm focus:outline-none focus:border-indigo-500">
+                            <button onclick="placeCustomBid('${p.id}')" ${isWinning ? 'disabled' : ''} class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-30 disabled:cursor-not-allowed px-2 py-1 rounded text-sm"><i class="fa-solid fa-check"></i></button>
+                        </div>
+                    </div>
+                `}).join('');
+
+                auctionView = `
+                    <div class="w-full max-w-lg mx-auto flex flex-col gap-4 fade-in">
+                        
+                        <!-- Discord-style Embed -->
+                        <div class="discord-embed rounded shadow-xl p-4 flex flex-col relative w-full text-[15px] leading-snug">
+                            <div class="flex justify-between items-start mb-2">
+                                <div class="discord-title font-bold text-lg">
+                                    ${active.name} (Gen ${active.gen})
+                                </div>
+                                <img src="${active.sprite}" alt="${active.name}" class="w-20 h-20 rendering-pixelated absolute top-2 right-2 drop-shadow-md">
+                            </div>
+
+                            <div class="discord-header">Typing</div>
+                            <div class="mb-2">${active.types}</div>
+
+                            <div class="discord-header">Abilities</div>
+                            <div class="mb-2">${active.abilities}</div>
+
+                            <div class="discord-header">Base Stats (BST: ${active.bst})</div>
+                            <div class="mb-2">${active.stats}</div>
+
+                            <div class="flex gap-12 mt-2">
+                                <div>
+                                    <div class="discord-header">Weight</div>
+                                    <div>${active.weight}</div>
+                                </div>
+                                <div>
+                                    <div class="discord-header">Gender Rate</div>
+                                    <div>${active.genderRateStr}</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Bidding Area -->
+                        <div class="bg-slate-800 rounded-xl p-4 border border-slate-700 shadow-xl relative overflow-hidden">
+                            <div class="text-center mb-4">
+                                <div class="text-xs text-slate-400 uppercase tracking-widest font-bold mb-1">Current Highest Bid</div>
+                                <div class="text-4xl font-black ${highestBidder ? 'text-emerald-400' : 'text-slate-300'} drop-shadow-sm">
+                                    ${state.currentBid} <span class="text-xl text-slate-500">pts</span>
+                                </div>
+                                <div class="text-sm font-bold mt-1 ${highestBidder ? 'text-white' : 'text-slate-500'}">${highestBidderName}</div>
+                            </div>
+
+                            <div class="flex flex-col gap-1 mb-4 max-h-[30vh] overflow-y-auto pr-1 custom-scrollbar">
+                                ${biddingControls}
+                            </div>
+
+                            <div class="flex gap-2">
+                                <button onclick="state.activeNomination = null; renderApp();" class="w-1/3 bg-slate-700 hover:bg-slate-600 text-white font-bold py-3 rounded-lg transition-colors">
+                                    Cancel
+                                </button>
+                                <button onclick="sellPokemon()" class="w-2/3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-30 disabled:hover:bg-emerald-600 text-white font-black text-xl py-3 rounded-lg shadow-lg transform transition-transform active:scale-95" ${!state.highestBidderId ? 'disabled' : ''}>
+                                    SOLD!
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            } else {
+                auctionView = `
+                    <div class="flex flex-col items-center justify-center h-full text-slate-500 bg-slate-800/50 rounded-xl border border-slate-700/50 border-dashed p-8">
+                        <i class="fa-solid fa-hand-pointer text-6xl mb-4 opacity-50"></i>
+                        <h3 class="text-xl font-bold">Select a Pokémon</h3>
+                        <p class="text-center mt-2 max-w-sm mb-6">Click a Pokémon from the generated pool on the left to display its stats and start bidding, or pick randomly.</p>
+                        <button onclick="nominateRandom()" class="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-3 px-6 rounded-full shadow-lg transition-transform hover:scale-105 active:scale-95 flex items-center gap-2">
+                            <i class="fa-solid fa-dice text-xl"></i> Nominate Random Pokémon
+                        </button>
+                    </div>
+                `;
+            }
+
+            const playerRosters = state.players.map(p => {
+                const rosterSprites = p.roster.map(r => `
+                    <div class="relative group">
+                        <img src="${r.sprite}" class="w-10 h-10 bg-slate-900 rounded border border-slate-600 rendering-pixelated" title="${r.name} (${r.cost} pts)">
+                        <div class="absolute -bottom-1 -right-1 bg-slate-800 text-[10px] font-bold px-1 rounded border border-slate-600 leading-tight">${r.cost}</div>
+                    </div>
+                `).join('');
+
+                return `
+                <div class="bg-slate-800 p-3 rounded-lg border-t-4 ${p.colorClass.replace('bg-', 'border-')} shadow-md flex flex-col">
+                    <div class="flex justify-between items-end border-b border-slate-700 pb-2 mb-2">
+                        <h4 class="font-bold text-sm truncate pr-2">${p.name}</h4>
+                        <div class="text-right">
+                            <span class="font-black text-emerald-400 leading-none">${p.budget}</span><span class="text-xs text-slate-400 ml-1">pts</span>
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap gap-1 content-start flex-1 min-h-[44px]">
+                        ${rosterSprites || '<span class="text-xs text-slate-500 italic mt-2">Empty</span>'}
+                    </div>
+                </div>
+            `}).join('');
+
+            app.innerHTML = `
+                <!-- Left: Pool -->
+                <div class="w-full md:w-1/4 lg:w-1/5 bg-slate-800 border-r border-slate-700 flex flex-col h-full shrink-0">
+                    <div class="p-3 border-b border-slate-700 bg-slate-800/90 z-10 shadow-sm flex flex-col gap-2">
+                        <div class="flex justify-between items-center">
+                            <h3 class="font-bold text-xs text-slate-400 uppercase tracking-wider">Round ${state.round} Pool</h3>
+                            <span class="bg-slate-700 text-xs px-2 py-0.5 rounded-full">${state.filteredPool.length} left</span>
+                        </div>
+                        ${state.hidePool ? '' : `
+                        <div class="relative">
+                            <input type="text" id="search-pool" value="${state.searchQuery}" placeholder="Search..." class="w-full bg-slate-900 border border-slate-600 rounded-full pl-8 pr-3 py-1.5 text-sm text-white focus:outline-none focus:border-indigo-500" onkeyup="filterPool(event)">
+                            <i class="fa-solid fa-search absolute left-3 top-2.5 text-slate-500 text-xs"></i>
+                        </div>
+                        `}
+                        <button onclick="nominateRandom()" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold py-2 rounded shadow transition-colors flex items-center justify-center gap-2 ${state.filteredPool.length === 0 ? 'opacity-50 cursor-not-allowed' : ''}" ${state.filteredPool.length === 0 ? 'disabled' : ''}>
+                            <i class="fa-solid fa-dice"></i> Nominate Random
+                        </button>
+                    </div>
+                    <div class="flex-1 overflow-y-auto p-2 custom-scrollbar">
+                        <div class="grid grid-cols-3 xl:grid-cols-4 gap-2">
+                            ${poolGrid}
+                        </div>
+                        ${state.filteredPool.length === 0 ? '' : ''}
+                    </div>
+                </div>
+
+                <!-- Center: Active Auction -->
+                <div class="flex-1 bg-slate-900 p-4 md:p-6 flex flex-col justify-center h-full overflow-y-auto custom-scrollbar min-w-[320px]">
+                    ${auctionView}
+                </div>
+
+                <!-- Right: Player Rosters -->
+                <div class="w-full md:w-1/3 lg:w-1/4 bg-slate-800/80 border-l border-slate-700 h-full flex flex-col shrink-0">
+                     <div class="p-3 border-b border-slate-700 bg-slate-800/90 z-10 shadow-sm">
+                        <h3 class="font-bold text-xs text-slate-400 uppercase tracking-wider">Team Rosters</h3>
+                    </div>
+                    <div class="flex-1 overflow-y-auto p-3 flex flex-col gap-3 custom-scrollbar">
+                        ${playerRosters}
+                    </div>
+                </div>
+            `;
+            
+            if (state.searchQuery) {
+                const searchInput = document.getElementById('search-pool');
+                if(searchInput) {
+                    searchInput.focus();
+                    searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
+                }
+            }
+        }
+
+        function renderApp() {
+            if (state.phase === 'setup') {
+                renderSetup();
+            } else if (state.phase === 'generating') {
+                document.getElementById('header-controls').innerHTML = '';
+                document.getElementById('app').innerHTML = `
+                    <div class="w-full h-full flex flex-col items-center justify-center bg-slate-900">
+                        <div class="text-center max-w-md w-full p-8 bg-slate-800 rounded-xl shadow-2xl border border-slate-700">
+                            <i class="fa-solid fa-circle-notch fa-spin text-5xl text-indigo-500 mb-6"></i>
+                            <h2 class="text-2xl font-bold mb-2">Generating Round ${state.round}</h2>
+                            <p id="loading-text" class="text-slate-400 text-sm mb-4">Fetching Pokémon and validating evolution chains...</p>
+                            <div class="w-full bg-slate-700 h-2 rounded-full overflow-hidden">
+                                <div class="bg-indigo-500 h-full w-full animate-pulse"></div>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            } else if (state.phase === 'draft' || state.phase === 'complete') {
+                renderDraft();
+            }
+        }
+
+        window.onload = renderApp;
+    </script>
+</body>
+</html>
